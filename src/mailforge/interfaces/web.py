@@ -524,7 +524,11 @@ class WorkerSupervisor:
                         campaign_id,
                         provider_ref,
                         self.credential_resolver,
-                        gate=LiveSendGate.from_environment(explicit_flag=True),
+                        # The server-issued, exact-scope campaign grant is the
+                        # authorization boundary for ordinary external sends.
+                        # Direct SMTP callers retain the separate environment
+                        # gate; the packaged operator must not need one.
+                        gate=LiveSendGate(enabled=True),
                         retry_deferred=False,
                         stop_after=None,
                         worker_id=f"web-{threading.get_ident()}",
@@ -609,7 +613,15 @@ class WorkerSupervisor:
                             "status": campaign["status"],
                         },
                     )
-                if campaign["status"] in {"running", "pausing"}:
+                configuration = json.loads(campaign["configuration_json"] or "{}")
+                if configuration.get("execution_mode") == "external_smtp":
+                    authorization_ref = configuration.get("external_authorization_ref")
+                    provider_ref = campaign["provider_account_ref"]
+                    if authorization_ref and provider_ref:
+                        self.outbound.store.close_provider_operation_grant(
+                            authorization_ref, account_ref=provider_ref
+                        )
+                if campaign["status"] in {"ready", "running", "pausing"}:
                     self.outbound.store.transition_campaign(
                         campaign_id, CampaignStatus.FAILED, "worker_failed"
                     )
@@ -758,6 +770,7 @@ class WebRuntime:
             worker_start=self.workers.start,
         )
         self.workers.on_completed = self._advance_recurring_campaign
+        self._reconcile_failed_external_campaigns()
         self.list_processing = ListProcessingService(self.store)
         self.list_comparison = ListComparisonService(self.store)
         self.frontend_dir = Path(frontend_dir) if frontend_dir else None
@@ -784,6 +797,37 @@ class WebRuntime:
                     )
             except ValueError:
                 pass
+
+    def _reconcile_failed_external_campaigns(self) -> None:
+        """Close grants left by a pre-transport worker failure before restart."""
+
+        with self.store.connect() as connection:
+            rows = connection.execute(
+                "SELECT c.id, c.status, c.provider_account_ref, c.configuration_json "
+                "FROM campaigns c WHERE json_extract(c.configuration_json, "
+                "'$.execution_mode') = 'external_smtp' "
+                "AND EXISTS (SELECT 1 FROM operational_events e "
+                "WHERE e.aggregate_type = 'campaign' "
+                "AND e.aggregate_id = c.id AND e.event_type = 'campaign_worker_failed') "
+                "AND NOT EXISTS (SELECT 1 FROM delivery_attempts da "
+                "JOIN delivery_intents di ON di.id = da.intent_id "
+                "WHERE di.campaign_id = c.id)"
+            ).fetchall()
+        for row in rows:
+            configuration = json.loads(row["configuration_json"] or "{}")
+            authorization_ref = configuration.get("external_authorization_ref")
+            provider_ref = row["provider_account_ref"]
+            if authorization_ref and provider_ref:
+                self.store.close_provider_operation_grant(
+                    authorization_ref, account_ref=provider_ref
+                )
+            if row["status"] == CampaignStatus.READY.value:
+                try:
+                    self.store.transition_campaign(
+                        row["id"], CampaignStatus.FAILED, "worker_failed"
+                    )
+                except ValueError:
+                    pass
 
     def _advance_recurring_campaign(self, campaign_id: str) -> None:
         try:

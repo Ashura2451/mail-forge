@@ -125,7 +125,7 @@ def test_campaign_executes_complete_loopback_smtp_lifecycle(monkeypatch, tmp_pat
 
 
 def test_external_campaign_authorization_binds_prepared_identity_without_contact(
-    tmp_path: Path,
+    monkeypatch, tmp_path: Path
 ):
     with TestClient(
         create_app(
@@ -204,6 +204,19 @@ def test_external_campaign_authorization_binds_prepared_identity_without_contact
         workspace = client.get(f"/api/v1/campaigns/{campaign}/workspace").json()
         assert workspace["campaign"]["configuration"]["execution_mode"] == "external_smtp"
         assert workspace["execution"]["mode"] == "external_smtp"
+
+        runtime = client.app.state.runtime
+        observed = {}
+
+        def fake_execute_provider(
+            campaign_id, provider_ref, resolver, *, gate, **_kwargs
+        ):
+            observed["gate_enabled"] = gate.enabled
+            return runtime.campaigns.report(campaign_id), object()
+
+        monkeypatch.setattr(runtime.outbound, "execute_provider", fake_execute_provider)
+        runtime.workers._run(campaign)
+        assert observed["gate_enabled"] is True
 
 
 def test_canonical_campaign_pacing_handles_provider_rate_policy(monkeypatch, tmp_path: Path):

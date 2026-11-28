@@ -69,7 +69,12 @@ CAMPAIGN_TRANSITIONS: dict[CampaignStatus, frozenset[CampaignStatus]] = {
     CampaignStatus.DRAFT: frozenset({CampaignStatus.VALIDATING, CampaignStatus.CANCELED}),
     CampaignStatus.VALIDATING: frozenset({CampaignStatus.READY, CampaignStatus.FAILED}),
     CampaignStatus.READY: frozenset(
-        {CampaignStatus.SCHEDULED, CampaignStatus.RUNNING, CampaignStatus.CANCELED}
+        {
+            CampaignStatus.SCHEDULED,
+            CampaignStatus.RUNNING,
+            CampaignStatus.FAILED,
+            CampaignStatus.CANCELED,
+        }
     ),
     CampaignStatus.SCHEDULED: frozenset(
         {CampaignStatus.RUNNING, CampaignStatus.PAUSING, CampaignStatus.CANCELED}

@@ -3159,6 +3159,20 @@ class CampaignStore:
             if updated.rowcount != 1:
                 raise PermissionError("campaign authorization has no remaining submission")
 
+    def close_provider_operation_grant(
+        self, authorization_ref: str, *, account_ref: str
+    ) -> None:
+        """Close an external grant after a durable pre-transport failure."""
+
+        _assert_safe_reference(authorization_ref, "provider_grant.authorization_ref")
+        _assert_safe_reference(account_ref, "provider_grant.account_ref")
+        with self.transaction(immediate=True) as connection:
+            connection.execute(
+                "UPDATE provider_operation_grants SET consumed_submissions = max_submissions "
+                "WHERE authorization_ref = ? AND account_ref = ?",
+                (authorization_ref, account_ref),
+            )
+
     def reserve_provider_test_submission(
         self,
         *,
