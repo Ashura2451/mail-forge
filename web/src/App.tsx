@@ -1654,6 +1654,8 @@ function Sender({
     sender: "",
   });
   const [preview, setPreview] = useState<ApiRecord | null>(null);
+  const [externalPreview, setExternalPreview] = useState<ApiRecord | null>(null);
+  const [externalExpiresAt, setExternalExpiresAt] = useState("");
   const [testRecipient, setTestRecipient] = useState("");
   const [testPrepared, setTestPrepared] = useState("");
   const [testResult, setTestResult] = useState<ApiRecord | null>(null);
@@ -1844,16 +1846,34 @@ function Sender({
     onRun(async () => {
       let result: ApiRecord;
       if (path === "send") {
-        await api<ApiRecord>(`/campaigns/${campaign.campaign.id}/authorize`, {
-          method: "POST",
-        });
-        result = await api<ApiRecord>(
-          `/campaigns/${campaign.campaign.id}/execute`,
-          {
-            method: "POST",
-            body: JSON.stringify({ mode: "loopback_smtp" }),
-          },
+        const providerHost = String(campaign.provider?.host || "").toLowerCase();
+        const externalProvider = Boolean(
+          providerHost && !["localhost", "127.0.0.1", "::1"].includes(providerHost),
         );
+        if (externalProvider && campaign.execution?.mode !== "external_smtp") {
+          const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+          result = await api<ApiRecord>(
+            `/campaigns/${campaign.campaign.id}/external-authorization-preview`,
+          );
+          setExternalExpiresAt(expiresAt);
+          setExternalPreview(result);
+        } else if (campaign.execution?.mode === "external_smtp") {
+          result = await api<ApiRecord>(
+            `/campaigns/${campaign.campaign.id}/execute-external`,
+            { method: "POST" },
+          );
+        } else {
+          await api<ApiRecord>(`/campaigns/${campaign.campaign.id}/authorize`, {
+            method: "POST",
+          });
+          result = await api<ApiRecord>(
+            `/campaigns/${campaign.campaign.id}/execute`,
+            {
+              method: "POST",
+              body: JSON.stringify({ mode: "loopback_smtp" }),
+            },
+          );
+        }
       } else if (path === "preview")
         result = await api<ApiRecord>(
           `/campaigns/${campaign.campaign.id}/preview`,
@@ -1875,6 +1895,34 @@ function Sender({
       setCampaign(next);
       return result;
     }, message);
+  const authorizeExternal = () => {
+    if (!campaign?.campaign?.id || !externalPreview || !externalExpiresAt) return;
+    onRun(async () => {
+      const result = await api<ApiRecord>(
+        `/campaigns/${campaign.campaign.id}/prepare-external-authorization`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            purpose: "operator-confirmed external send",
+            expires_at: externalExpiresAt,
+            max_submissions: externalPreview.recipients?.length || 0,
+            prepared_set_hash: externalPreview.prepared_set_hash,
+            confirm_exact_scope: true,
+          }),
+        },
+      );
+      const started = await api<ApiRecord>(
+        `/campaigns/${campaign.campaign.id}/execute-external`,
+        { method: "POST" },
+      );
+      setExternalPreview(null);
+      setExternalExpiresAt("");
+      setCampaign(
+        await api<ApiRecord>(`/campaigns/${campaign.campaign.id}/workspace`),
+      );
+      return { ...result, ...started };
+    }, "Authorized external send started");
+  };
   const schedule = (scheduledAt: string) =>
     campaign?.campaign?.id &&
     onRun(async () => {
@@ -1968,12 +2016,17 @@ function Sender({
         onNew={() => {
           setCampaign(null);
           setPreview(null);
+          setExternalPreview(null);
+          setExternalExpiresAt("");
           setTestPrepared("");
           setTestResult(null);
           setHtmlFeedback([]);
         }}
         onNavigate={onNavigate}
         onLocalTest={localTest}
+        externalPreview={externalPreview}
+        externalExpiresAt={externalExpiresAt}
+        onExternalAuthorize={authorizeExternal}
         testResult={testResult}
         htmlFeedback={htmlFeedback}
       />
@@ -2225,6 +2278,9 @@ function SendReview({
   onNew,
   onNavigate,
   onLocalTest,
+  externalPreview,
+  externalExpiresAt,
+  onExternalAuthorize,
 }: {
   campaign: ApiRecord;
   draftMeta: { subject: string; text: string; sender: string };
@@ -2242,10 +2298,16 @@ function SendReview({
   onNew: () => void;
   onNavigate: Navigate;
   onLocalTest: () => void;
+  externalPreview: ApiRecord | null;
+  externalExpiresAt: string;
+  onExternalAuthorize: () => void;
 }) {
   const status = campaign.campaign?.status || "draft";
   const [scheduleAt, setScheduleAt] = useState("");
   const [confirmOpen, setConfirmOpen] = useState(false);
+  useEffect(() => {
+    if (externalPreview) setConfirmOpen(true);
+  }, [externalPreview]);
   const report = campaign.report || {};
   const recipients: ApiRecord[] =
     campaign.preview || campaign.recipients || campaign.audience?.items || [];
@@ -2270,6 +2332,14 @@ function SendReview({
   const accountName = campaign.provider?.display_name ||
     (account ? "Selected sending account" : "No sending account selected");
   const sendLabel = `Send ${total.toLocaleString()} email${total === 1 ? "" : "s"}`;
+  const providerHost = String(campaign.provider?.host || "").toLowerCase();
+  const externalProvider = Boolean(
+    providerHost && !["localhost", "127.0.0.1", "::1"].includes(providerHost),
+  );
+  const externalPending =
+    externalProvider && campaign.execution?.mode !== "external_smtp";
+  const statusLabel =
+    externalPending && status === "ready" ? "Awaiting external authorization" : status;
   const canSend = Boolean(account && status === "ready" && !blockers.length);
   const progressCounts = campaign.progress?.counts || {};
   const acceptedCount = progressCounts.accepted || 0;
@@ -2326,7 +2396,7 @@ function SendReview({
             only after you confirm this exact review.
           </p>
         </div>
-        <StatusTag value={status === "draft" ? "Draft" : status} />
+        <StatusTag value={statusLabel === "draft" ? "Draft" : statusLabel} />
       </div>
       <Panel className="review-panel">
         <div className="scope-strip review-scope">
@@ -2420,6 +2490,15 @@ function SendReview({
           {!account && !blockers.length && (
             <p className="panel-detail">Choose a sending account to enable sending.</p>
           )}
+          {externalPending && !blockers.length && (
+            <div className="review-warning" role="status">
+              <strong>External account selected</strong>
+              <span>
+                Review the exact recipients and message, then explicitly authorize the
+                bounded external submission. No provider connection happens before that confirmation.
+              </span>
+            </div>
+          )}
           {sendFailureMessage && (
             <div className={requiresReconciliation ? "review-warning" : "review-error"} role="alert">
               <strong>
@@ -2437,7 +2516,7 @@ function SendReview({
             disabled={!canSend}
             onClick={() => setConfirmOpen(true)}
           >
-            {sendLabel}
+            {externalPending ? "Review external send" : sendLabel}
           </button>
           {status === "ready" && (
             <div className="schedule-control">
@@ -2536,16 +2615,57 @@ function SendReview({
       {confirmOpen && (
         <div className="dialog-backdrop" role="presentation">
           <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="send-confirm-title">
-            <h2 id="send-confirm-title">Confirm send</h2>
+            <h2 id="send-confirm-title">
+              {externalPreview
+                ? "Confirm external send"
+                : externalPending
+                  ? "Review external send"
+                  : "Confirm send"}
+            </h2>
             <p>
-              Send {total.toLocaleString()} email{total === 1 ? "" : "s"} using {accountName}?
+              {externalPreview
+                ? `Authorize ${externalPreview.recipients?.length || 0} external submission${externalPreview.recipients?.length === 1 ? "" : "s"} using ${accountName}?`
+                : `Send ${total.toLocaleString()} email${total === 1 ? "" : "s"} using ${accountName}?`}
             </p>
+            {externalPreview && (
+              <div className="review-note" role="status">
+                <strong>Exact external scope</strong>
+                <ul>
+                  {(externalPreview.recipients || []).map((recipient: string) => (
+                    <li key={recipient}>{recipient}</li>
+                  ))}
+                </ul>
+                <span>
+                  {externalPreview.provider?.host}:{externalPreview.provider?.port} · {externalPreview.provider?.tls_mode} · expires {new Date(externalExpiresAt).toLocaleString()}
+                </span>
+              </div>
+            )}
             <p className="panel-detail">
-              The reviewed recipients, sender and message will be bound to this send. Provider acceptance is recorded; inbox delivery is not guaranteed.
+              {externalPreview
+                ? "Mailforge will bind this exact recipient and prepared-message scope to a server-issued grant before opening the provider connection. Provider acceptance is recorded; inbox delivery is not guaranteed."
+                : externalPending
+                  ? "No provider connection will be made yet. The next step only loads the exact scope and authorization details for review."
+                  : "The reviewed recipients, sender and message will be bound to this send. Provider acceptance is recorded; inbox delivery is not guaranteed."}
             </p>
             <div className="button-group dialog-actions">
               <button onClick={() => setConfirmOpen(false)}>Keep reviewing</button>
-              <button className="primary-button" onClick={confirmSend}>Confirm send</button>
+              <button
+                className="primary-button"
+                onClick={
+                  externalPreview
+                    ? () => {
+                        setConfirmOpen(false);
+                        onExternalAuthorize();
+                      }
+                    : confirmSend
+                }
+              >
+                {externalPreview
+                  ? "Authorize and send"
+                  : externalPending
+                    ? "Review exact scope"
+                    : "Confirm send"}
+              </button>
             </div>
           </div>
         </div>

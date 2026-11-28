@@ -192,6 +192,48 @@ def test_compose_keeps_inputs_and_explains_non_json_backend_failure(local_page) 
     assert page.get_by_text("exact membership retained", exact=False).is_visible()
 
 
+def test_external_account_requires_exact_scope_authorization_before_contact(local_page) -> None:
+    page, base = local_page
+    page.goto(f"{base}/send", wait_until="networkidle")
+    registration = page.evaluate(
+        """async ({path, payload}) => {
+            const csrf = document.cookie.split('; ').find(item => item.startsWith('mailforge_csrf='))?.split('=')[1] || '';
+            const response = await fetch(path, {method: 'POST', headers: {'content-type': 'application/json', 'x-mailforge-csrf': decodeURIComponent(csrf)}, body: JSON.stringify(payload)});
+            return {status: response.status, body: await response.json()};
+        }""",
+        {
+            "path": f"{base}/api/v1/providers",
+            "payload": {
+                "ref": "mailtrap-qualification",
+                "display_name": "Mailtrap qualification",
+                "sender_email": "sender@sandbox.example.com",
+                "kind": "smtp",
+                "host": "smtp.mailtrap.io",
+                "port": 2525,
+                "username": "mailtrap-user",
+                "credential_ref": "env:MAILFORGE_MAILTRAP_PASSWORD",
+                "tls_mode": "starttls",
+                "auth_method": "password",
+            },
+        },
+    )
+    assert registration["status"] == 200, registration
+    page.reload(wait_until="networkidle")
+    page.get_by_label(re.compile("Paste addresses")).fill("synthetic-recipient@example.com")
+    page.get_by_label("Sender email").fill("sender@sandbox.example.com")
+    page.get_by_label("Subject").fill("External qualification preview")
+    page.get_by_label(re.compile("Plain-text version")).fill("Hello external scope")
+    page.get_by_label("Email account").select_option("mailtrap-qualification")
+    page.get_by_role("button", name="Review exact send", exact=True).click()
+    page.get_by_role("button", name="Review external send", exact=True).click()
+    page.get_by_role("button", name="Review exact scope", exact=True).click()
+
+    page.get_by_text("Exact external scope", exact=True).wait_for()
+    assert page.get_by_text("smtp.mailtrap.io", exact=False).is_visible()
+    assert page.get_by_text("synthetic-recipient@example.com", exact=True).first.is_visible()
+    assert page.get_by_role("button", name="Authorize and send", exact=True).is_visible()
+
+
 def test_sorted_result_handoff_selects_the_transferred_list_in_compare(local_page) -> None:
     page, base = local_page
     page.goto(f"{base}/sort", wait_until="networkidle")
