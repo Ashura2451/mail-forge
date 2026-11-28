@@ -211,7 +211,7 @@ function App() {
     ) : view === "compare" ? (
       <CompareLists data={data} onRun={run} onNavigate={navigate} />
     ) : view === "send" ? (
-      <Sender onRun={run} onNavigate={navigate} />
+      <Sender onRun={run} onNavigate={navigate} onError={setError} />
     ) : view === "history" ? (
       <Activity data={data} onNavigate={navigate} />
     ) : view === "accounts" ? (
@@ -1624,9 +1624,11 @@ function CompareLists({
 function Sender({
   onRun,
   onNavigate,
+  onError,
 }: {
   onRun: Action;
   onNavigate: Navigate;
+  onError: (message: string) => void;
 }) {
   const [lists, setLists] = useState<ApiRecord[]>([]);
   const [accounts, setAccounts] = useState<ApiRecord[]>([]);
@@ -1679,10 +1681,12 @@ function Sender({
     const timer = window.setInterval(() => {
       void api<ApiRecord>(`/campaigns/${campaign.campaign.id}/workspace`).then(
         setCampaign,
-      );
+      ).catch((caught) => {
+        onError(caught instanceof Error ? caught.message : "Unable to refresh send status");
+      });
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [campaign?.campaign?.id]);
+  }, [campaign?.campaign?.id, onError]);
   const canReview = Boolean(
     (recipientText.trim() || listId || recipientFile) &&
     sender.trim() &&
@@ -1807,10 +1811,12 @@ function Sender({
         published.current_published_revision_id ||
         createdDoc.current_published_revision_id;
       setRevisionId(publishedRevisionId);
+      const campaignName = `Send · ${subject}`.slice(0, 120) +
+        ` · ${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
       const created = await api<ApiRecord>("/campaigns", {
         method: "POST",
         body: JSON.stringify({
-          name: `Send · ${subject}`,
+          name: campaignName,
           list_id: resolvedListId,
           message_revision_id: publishedRevisionId,
           provider_account_ref: account || null,
@@ -2266,8 +2272,24 @@ function SendReview({
   const sendLabel = `Send ${total.toLocaleString()} email${total === 1 ? "" : "s"}`;
   const canSend = Boolean(account && status === "ready" && !blockers.length);
   const progressCounts = campaign.progress?.counts || {};
+  const acceptedCount = progressCounts.accepted || 0;
+  const ambiguousCount = progressCounts.ambiguous || 0;
+  const deferredCount = progressCounts.deferred || 0;
+  const permanentFailureCount = progressCounts.permanent_failure || 0;
   const sentCount =
     progressCounts.accepted ?? progressCounts.submitted ?? progressCounts.attempted ?? 0;
+  const requiresReconciliation =
+    campaign.execution?.state?.key === "requires_reconciliation" || ambiguousCount > 0;
+  const sendFailureMessage =
+    status === "completed" && (permanentFailureCount > 0 || deferredCount > 0)
+      ? `Send completed with ${permanentFailureCount + deferredCount} confirmed failure${permanentFailureCount + deferredCount === 1 ? "" : "s"}. ${acceptedCount} recipient${acceptedCount === 1 ? " was" : "s were"} accepted by the provider.`
+      : status === "failed"
+      ? acceptedCount || ambiguousCount || deferredCount || permanentFailureCount
+        ? `Sending stopped after ${acceptedCount} accepted recipient${acceptedCount === 1 ? "" : "s"}. Check Activity for the recorded failures before retrying.`
+        : "Sending stopped before a recipient submission was recorded. Your reviewed message and audience remain available."
+      : requiresReconciliation
+        ? `${ambiguousCount} recipient submission${ambiguousCount === 1 ? " has" : "s have"} an uncertain provider outcome. Do not retry those recipients until Activity records a reconciliation decision.`
+        : null;
   const normalizationNotes = htmlFeedback.filter(
     (item) => item.severity !== "ERROR",
   );
@@ -2398,6 +2420,18 @@ function SendReview({
           {!account && !blockers.length && (
             <p className="panel-detail">Choose a sending account to enable sending.</p>
           )}
+          {sendFailureMessage && (
+            <div className={requiresReconciliation ? "review-warning" : "review-error"} role="alert">
+              <strong>
+                {requiresReconciliation
+                  ? "Submission status needs review"
+                  : status === "completed"
+                    ? "Send completed with failures"
+                    : "Send did not complete"}
+              </strong>
+              <span>{sendFailureMessage}</span>
+            </div>
+          )}
           <button
             className="primary-button"
             disabled={!canSend}
@@ -2423,11 +2457,16 @@ function SendReview({
       </Panel>
       {(status === "running" || status === "paused") && (
         <Panel className="progress-panel">
-          <strong>{status === "paused" ? "Sending paused" : "Sending…"}</strong>
+          <strong>{requiresReconciliation ? "Submission status needs review" : status === "paused" ? "Sending paused" : "Sending…"}</strong>
           <span>{sentCount.toLocaleString()} of {total.toLocaleString()} accepted by the provider</span>
+          {requiresReconciliation && (
+            <span>Activity contains the attempt evidence. Reconcile the uncertain recipient before sending it again.</span>
+          )}
           <div className="button-group">
             {status === "running" ? (
               <button onClick={() => onAction("pause", "Sending paused")}>Pause sending</button>
+            ) : requiresReconciliation ? (
+              <button onClick={() => onNavigate("history")}>Review Activity</button>
             ) : (
               <button onClick={() => onAction("resume", "Sending resumed")}>Resume sending</button>
             )}
@@ -2439,8 +2478,12 @@ function SendReview({
       )}
       {status === "completed" && (
         <Panel className="result-panel send-result">
-          <strong>Send complete</strong>
-          <span>{sentCount.toLocaleString()} emails were accepted by the provider.</span>
+          <strong>{sendFailureMessage ? "Send completed with failures" : "Send complete"}</strong>
+          <span>
+            {sendFailureMessage
+              ? `${sentCount.toLocaleString()} emails were accepted by the provider; review Activity for the confirmed failures.`
+              : `${sentCount.toLocaleString()} emails were accepted by the provider.`}
+          </span>
           <button onClick={() => onNavigate("history")}>View activity</button>
         </Panel>
       )}

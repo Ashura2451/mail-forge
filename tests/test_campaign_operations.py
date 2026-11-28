@@ -177,6 +177,44 @@ def test_browser_workspace_routes_share_the_operations_facade(tmp_path: Path) ->
         assert client.get(f"/api/v1/campaigns/{campaign_id}/export?format=csv").status_code == 200
 
 
+def test_duplicate_send_name_returns_json_conflict_without_delivery_attempt(
+    tmp_path: Path,
+) -> None:
+    with TestClient(
+        create_app(
+            tmp_path / "duplicate-name.sqlite3",
+            allowed_hosts={"testserver", "127.0.0.1", "localhost", "::1"},
+        )
+    ) as client:
+        headers = {"x-mailforge-csrf": client.get("/api/v1/session").json()["csrf_token"]}
+        list_id = client.post(
+            "/api/v1/lists", headers=headers, json={"name": "Duplicate name audience"}
+        ).json()["id"]
+        first = client.post(
+            "/api/v1/campaigns",
+            headers=headers,
+            json={"name": "Same send", "list_id": list_id},
+        )
+        second = client.post(
+            "/api/v1/campaigns",
+            headers=headers,
+            json={"name": "Same send", "list_id": list_id},
+        )
+
+        assert first.status_code == 200
+        assert second.status_code == 409
+        assert second.json() == {
+            "error": {
+                "code": "campaign_name_conflict",
+                "message": (
+                    "a send with this name already exists; start the send again "
+                    "to create a fresh attempt"
+                ),
+            }
+        }
+        assert client.get("/api/v1/campaigns").json()["items"][0]["report"]["total"] == 0
+
+
 def test_recurring_campaign_creates_a_fresh_scheduled_run(tmp_path: Path) -> None:
     with TestClient(
         create_app(

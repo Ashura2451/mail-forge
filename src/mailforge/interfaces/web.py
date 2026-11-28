@@ -2147,7 +2147,8 @@ def create_app(
         try:
             campaign_id = runtime.campaign_operations.create_draft(**payload.model_dump())
         except CampaignOperationsError as error:
-            return _error(404 if error.code.endswith("_not_found") else 400, error.code, str(error))
+            status = 409 if error.code == "campaign_name_conflict" else 400
+            return _error(status, error.code, str(error))
         return {"id": campaign_id}
 
     @app.patch(f"{API_PREFIX}/campaigns/{{campaign_id}}")

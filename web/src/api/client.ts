@@ -2,10 +2,83 @@ export type ApiRecord = Record<string, any>
 
 let csrf = ''
 
+export class ApiError extends Error {
+  status: number
+  code?: string
+  submissionUncertain: boolean
+
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    submissionUncertain = false,
+  ) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+    this.submissionUncertain = submissionUncertain
+  }
+}
+
+function submissionMayBeUncertain(path: string, method: string) {
+  return (
+    (method === 'POST' && path.endsWith('/execute')) ||
+    (method === 'POST' && path.endsWith('/test-send'))
+  )
+}
+
+function unexpectedResponseMessage(path: string, method: string, status: number) {
+  if (path === '/campaigns' && method === 'POST') {
+    return `The send draft could not be created (HTTP ${status}). Your message, recipients, files and settings are still on screen; no recipient submission was started.`
+  }
+  if (submissionMayBeUncertain(path, method)) {
+    return `The sending service returned an unexpected response (HTTP ${status}). Check Activity before retrying because submission status may be uncertain.`
+  }
+  return `The local service returned an unexpected response (HTTP ${status}). Your current work is still in place.`
+}
+
+async function readJsonResponse(
+  response: Response,
+  path: string,
+  method: string,
+  fallback: string,
+): Promise<ApiRecord> {
+  const body = await response.text()
+  let payload: ApiRecord | null = null
+  if (body.trim()) {
+    try {
+      const parsed = JSON.parse(body)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        payload = parsed as ApiRecord
+      }
+    } catch {
+      payload = null
+    }
+  }
+  if (!response.ok) {
+    throw new ApiError(
+      payload?.error?.message || unexpectedResponseMessage(path, method, response.status) || fallback,
+      response.status,
+      payload?.error?.code,
+      submissionMayBeUncertain(path, method),
+    )
+  }
+  if (!payload) {
+    throw new ApiError(
+      `The local service returned an invalid response. ${fallback}`,
+      response.status,
+      undefined,
+      submissionMayBeUncertain(path, method),
+    )
+  }
+  return payload
+}
+
 export async function bootstrapSession() {
-  const response = await fetch('/api/v1/session', { credentials: 'same-origin' })
-  const payload = await response.json()
-  if (!response.ok) throw new Error(payload.error?.message || 'Unable to establish local session')
+  const path = '/session'
+  const response = await fetch(`/api/v1${path}`, { credentials: 'same-origin' })
+  const payload = await readJsonResponse(response, path, 'GET', 'Unable to establish local session')
   csrf = payload.csrf_token
   return payload
 }
@@ -18,9 +91,7 @@ export async function api<T = ApiRecord>(path: string, init: RequestInit = {}): 
     headers.set('x-mailforge-csrf', csrf)
   }
   const response = await fetch(`/api/v1${path}`, { ...init, headers, credentials: 'same-origin' })
-  const payload = await response.json()
-  if (!response.ok) throw new Error(payload.error?.message || 'Mailforge request failed')
-  return payload
+  return readJsonResponse(response, path, method, 'Mailforge request failed') as Promise<T>
 }
 
 export async function upload(path: string, file: File, query = '') {
@@ -29,9 +100,7 @@ export async function upload(path: string, file: File, query = '') {
   const response = await fetch(`/api/v1${path}${query}`, {
     method: 'POST', body: form, credentials: 'same-origin', headers: { 'x-mailforge-csrf': csrf },
   })
-  const payload = await response.json()
-  if (!response.ok) throw new Error(payload.error?.message || 'Import failed')
-  return payload
+  return readJsonResponse(response, path, 'POST', 'Import failed')
 }
 
 export async function uploadWithFields(path: string, file: File, fields: Record<string, string>) {
@@ -41,9 +110,7 @@ export async function uploadWithFields(path: string, file: File, fields: Record<
   const response = await fetch(`/api/v1${path}`, {
     method: 'POST', body: form, credentials: 'same-origin', headers: { 'x-mailforge-csrf': csrf },
   })
-  const payload = await response.json()
-  if (!response.ok) throw new Error(payload.error?.message || 'Data Studio request failed')
-  return payload
+  return readJsonResponse(response, path, 'POST', 'Data Studio request failed')
 }
 
 export async function uploadMany(path: string, files: File[], fields: Record<string, string> = {}) {
@@ -51,9 +118,7 @@ export async function uploadMany(path: string, files: File[], fields: Record<str
   files.forEach(file => form.append('files', file))
   Object.entries(fields).forEach(([key, value]) => form.append(key, value))
   const response = await fetch(`/api/v1${path}`, { method: 'POST', body: form, credentials: 'same-origin', headers: { 'x-mailforge-csrf': csrf } })
-  const payload = await response.json()
-  if (!response.ok) throw new Error(payload.error?.message || 'Data Studio request failed')
-  return payload
+  return readJsonResponse(response, path, 'POST', 'Data Studio request failed')
 }
 
 export async function uploadFiles(path: string, files: Record<string, File>, fields: Record<string, string> = {}) {
@@ -61,9 +126,7 @@ export async function uploadFiles(path: string, files: Record<string, File>, fie
   Object.entries(files).forEach(([key, file]) => form.append(key, file))
   Object.entries(fields).forEach(([key, value]) => form.append(key, value))
   const response = await fetch(`/api/v1${path}`, { method: 'POST', body: form, credentials: 'same-origin', headers: { 'x-mailforge-csrf': csrf } })
-  const payload = await response.json()
-  if (!response.ok) throw new Error(payload.error?.message || 'Import failed')
-  return payload
+  return readJsonResponse(response, path, 'POST', 'Import failed')
 }
 
 export async function uploadAsset(file: File, kind: 'attachment' | 'image' = 'attachment') {
@@ -76,8 +139,7 @@ export async function exportSortSelection(jobId: string, providerKeys: string[],
     headers: { 'content-type': 'application/json', 'x-mailforge-csrf': csrf },
   })
   if (!response.ok) {
-    const payload = await response.json()
-    throw new Error(payload.error?.message || 'Sort export failed')
+    await readJsonResponse(response, `/list-tools/jobs/${jobId}/export-selected`, 'POST', 'Sort export failed')
   }
   return response.blob()
 }
@@ -90,9 +152,7 @@ export async function uploadComparison(main: File | null, references: File[], fi
   const response = await fetch('/api/v1/list-comparison/preview', {
     method: 'POST', body: form, credentials: 'same-origin', headers: { 'x-mailforge-csrf': csrf },
   })
-  const payload = await response.json()
-  if (!response.ok) throw new Error(payload.error?.message || 'Comparison failed')
-  return payload
+  return readJsonResponse(response, '/list-comparison/preview', 'POST', 'Comparison failed')
 }
 
 export async function exportComparison(result: ApiRecord) {
@@ -101,8 +161,7 @@ export async function exportComparison(result: ApiRecord) {
     headers: { 'content-type': 'application/json', 'x-mailforge-csrf': csrf },
   })
   if (!response.ok) {
-    const payload = await response.json()
-    throw new Error(payload.error?.message || 'Export failed')
+    await readJsonResponse(response, '/list-comparison/export', 'POST', 'Export failed')
   }
   return response.blob()
 }

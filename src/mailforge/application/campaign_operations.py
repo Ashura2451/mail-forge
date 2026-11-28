@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import sqlite3
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -234,6 +235,9 @@ class CampaignOperationsService:
         message_revision_id: str | None = None,
         provider_account_ref: str | None = None,
     ) -> str:
+        draft_name = name.strip()
+        if not draft_name:
+            raise CampaignOperationsError("send name is required", "campaign_name_invalid")
         source_type, source_id, audience_revision_id = self._source(
             list_id=list_id, segment_id=segment_id, revision_id=segment_revision_id
         )
@@ -259,28 +263,37 @@ class CampaignOperationsService:
                         max_concurrency=int(account.get("max_concurrency") or 1),
                     )
                 )
-        return self.campaigns.create_campaign(
-            name.strip(),
-            list_id,
-            description=description,
-            template_ref=f"campaign-template-{uuid.uuid4().hex[:12]}",
-            sender_config_ref=sender_ref,
-            configuration={
-                "communication_purpose": purpose,
-                "operator_authorization_required": True,
-                "sender_email": sender_email,
-                "subject": subject,
-                "text": text,
-                "unsubscribe_endpoint_ref": unsubscribe_endpoint_ref,
-                "one_click_unsubscribe": one_click_unsubscribe,
-                "dkim_signed": dkim_signed,
-            },
-            audience_source_type=source_type,
-            audience_source_id=source_id,
-            audience_revision_id=audience_revision_id,
-            message_revision_id=message_revision_id,
-            provider_account_ref=provider_account_ref,
-        )
+        try:
+            return self.campaigns.create_campaign(
+                draft_name,
+                list_id,
+                description=description,
+                template_ref=f"campaign-template-{uuid.uuid4().hex[:12]}",
+                sender_config_ref=sender_ref,
+                configuration={
+                    "communication_purpose": purpose,
+                    "operator_authorization_required": True,
+                    "sender_email": sender_email,
+                    "subject": subject,
+                    "text": text,
+                    "unsubscribe_endpoint_ref": unsubscribe_endpoint_ref,
+                    "one_click_unsubscribe": one_click_unsubscribe,
+                    "dkim_signed": dkim_signed,
+                },
+                audience_source_type=source_type,
+                audience_source_id=source_id,
+                audience_revision_id=audience_revision_id,
+                message_revision_id=message_revision_id,
+                provider_account_ref=provider_account_ref,
+            )
+        except sqlite3.IntegrityError as error:
+            if "campaigns.name" in str(error):
+                raise CampaignOperationsError(
+                    "a send with this name already exists; start the send again "
+                    "to create a fresh attempt",
+                    "campaign_name_conflict",
+                ) from error
+            raise
 
     def duplicate_campaign(self, campaign_id: str, *, name: str | None = None) -> str:
         """Create a fresh editable draft without copying authorization or outcomes."""

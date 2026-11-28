@@ -162,6 +162,36 @@ def test_compose_accepts_complete_html_document_metadata_and_assets(local_page) 
     assert page.get_by_title("Rendered email preview").is_visible()
 
 
+def test_compose_keeps_inputs_and_explains_non_json_backend_failure(local_page) -> None:
+    page, _base = local_page
+    page.route(
+        "**/api/v1/campaigns",
+        lambda route: route.fulfill(
+            status=500,
+            content_type="text/plain",
+            body="Internal Server Error",
+        )
+        if route.request.method == "POST"
+        else route.continue_(),
+    )
+    page.goto(f"{_base}/send", wait_until="networkidle")
+    page.get_by_label(re.compile("Paste addresses")).fill("preserved@example.com")
+    page.get_by_label("Subject").fill("Preserve this draft")
+    page.get_by_label(re.compile("HTML message")).fill("<p>Keep this message</p>")
+    page.get_by_label("Message attachments").set_input_files(
+        {"name": "attachment.txt", "mimeType": "text/plain", "buffer": b"keep me"}
+    )
+    page.get_by_role("button", name="Review exact send", exact=True).click()
+
+    page.get_by_role("alert").filter(
+        has_text="send draft could not be created"
+    ).wait_for()
+    assert page.get_by_label("Subject").input_value() == "Preserve this draft"
+    assert page.get_by_label(re.compile("HTML message")).input_value() == "<p>Keep this message</p>"
+    assert page.get_by_text("1 attachment", exact=True).is_visible()
+    assert page.get_by_text("exact membership retained", exact=False).is_visible()
+
+
 def test_sorted_result_handoff_selects_the_transferred_list_in_compare(local_page) -> None:
     page, base = local_page
     page.goto(f"{base}/sort", wait_until="networkidle")

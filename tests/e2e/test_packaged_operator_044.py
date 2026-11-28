@@ -178,7 +178,7 @@ def test_packaged_send_uses_controlled_smtp_and_does_not_duplicate_after_restart
                 page.get_by_role(
                     "row",
                     name=re.compile(
-                        r"^Send · Packaged qualification Local record Send completed\b"
+                        r"^Send · Packaged qualification · \S+ Local record Send completed\b"
                     ),
                 ).wait_for()
                 assert len(smtp.received_messages) == 2
